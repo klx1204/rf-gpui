@@ -85,7 +85,7 @@ use xkbcommon::xkb::{self, KEYMAP_COMPILE_NO_FLAGS, Keycode};
 
 use super::{
     display::{WaylandDisplay, refresh_interval_from_millihertz},
-    window::{WaylandWindowStatePtr, effective_ui_scale},
+    window::WaylandWindowStatePtr,
 };
 
 use crate::linux::{
@@ -1304,9 +1304,7 @@ impl WaylandConnection {
                 Rc::new(WaylandDisplay {
                     id: id.clone(),
                     name: output.name.clone(),
-                    bounds: output
-                        .bounds
-                        .to_pixels(effective_ui_scale(output.scale as f32)),
+                    bounds: output.bounds.to_pixels(output.scale as f32),
                     refresh_interval: output.refresh_interval,
                 }) as Rc<dyn PlatformDisplay>
             })

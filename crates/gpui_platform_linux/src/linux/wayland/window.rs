@@ -48,52 +48,6 @@ use gpui::{
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig, wgpu};
 
-/// Explicit UI scale override, e.g. `RUSTYFILES_UI_SCALE=1.75`.
-const RUSTYFILES_UI_SCALE_ENV: &str = "RUSTYFILES_UI_SCALE";
-
-fn valid_ui_scale(scale: f32) -> bool {
-    scale.is_finite() && (0.5..=4.0).contains(&scale)
-}
-
-fn parse_ui_scale(value: &str) -> Option<f32> {
-    let scale = value.trim().trim_matches('"').parse::<f32>().ok()?;
-    valid_ui_scale(scale).then_some(scale)
-}
-
-/// The scale scale of the desktop environment when the Wayland compositor reports 1.0.
-///
-/// Some sessions (Deepin/UOS with KWin) keep wl_output.scale at 1 and express the
-/// system UI scale (e.g. 175 %) only through Qt/X11 environment variables. Honor
-/// those so native Wayland windows are not tiny, while a real compositor scale
-/// (integer or fractional) always wins. `RUSTYFILES_UI_SCALE` overrides both.
-pub(super) fn effective_ui_scale(compositor_scale: f32) -> f32 {
-    if let Some(scale) = std::env::var(RUSTYFILES_UI_SCALE_ENV).ok().and_then(|v| parse_ui_scale(&v)) {
-        return scale;
-    }
-    if (compositor_scale - 1.0).abs() > 0.001 {
-        return compositor_scale;
-    }
-    let env_scale = std::env::var("QT_SCREEN_SCALE_FACTORS")
-        .ok()
-        .and_then(|v| v.split([';', ',']).find_map(parse_ui_scale))
-        .or_else(|| std::env::var("QT_SCALE_FACTOR").ok().and_then(|v| parse_ui_scale(&v)))
-        .or_else(|| {
-            std::env::var("QT_WAYLAND_FORCE_DPI")
-                .ok()
-                .and_then(|v| v.trim().parse::<f32>().ok())
-                .filter(|dpi| dpi.is_finite() && *dpi > 0.0)
-                .map(|dpi| dpi / 96.0)
-                .filter(|scale| valid_ui_scale(*scale))
-        });
-    let scale = env_scale.unwrap_or(1.0);
-    if (scale - 1.0).abs() > 0.001 {
-        log::info!(
-            "Using desktop UI scale factor {scale} (compositor reported {compositor_scale})"
-        );
-    }
-    scale
-}
-
 #[derive(Default)]
 pub(crate) struct Callbacks {
     request_frame: Option<Box<dyn FnMut(RequestFrameOptions)>>,
@@ -723,7 +677,7 @@ impl WaylandWindowState {
             display: None,
             renderer: Some(renderer),
             bounds,
-            scale: effective_ui_scale(1.0),
+            scale: 1.0,
             input_handler: None,
             decorations: WindowDecorations::Client,
             background_appearance: WindowBackgroundAppearance::Opaque,
@@ -1301,7 +1255,7 @@ impl WaylandWindowStatePtr {
 
     pub(crate) fn handle_fractional_scale_event(&self, event: wp_fractional_scale_v1::Event) {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
-            self.rescale(effective_ui_scale(scale as f32 / 120.0));
+            self.rescale(scale as f32 / 120.0);
             self.request_redraw();
         }
     }
@@ -1461,7 +1415,7 @@ impl WaylandWindowStatePtr {
                 if state.surface.version() < wl_surface::EVT_PREFERRED_BUFFER_SCALE_SINCE {
                     state.surface.set_buffer_scale(scale);
                     drop(state);
-                    self.rescale(effective_ui_scale(scale as f32));
+                    self.rescale(scale as f32);
                 } else {
                     drop(state);
                 }
@@ -1483,7 +1437,7 @@ impl WaylandWindowStatePtr {
                 if state.surface.version() < wl_surface::EVT_PREFERRED_BUFFER_SCALE_SINCE {
                     state.surface.set_buffer_scale(scale);
                     drop(state);
-                    self.rescale(effective_ui_scale(scale as f32));
+                    self.rescale(scale as f32);
                 } else {
                     drop(state);
                 }
@@ -1497,7 +1451,7 @@ impl WaylandWindowStatePtr {
                 if state.globals.fractional_scale_manager.is_none() {
                     state.surface.set_buffer_scale(factor);
                     drop(state);
-                    self.rescale(effective_ui_scale(factor as f32));
+                    self.rescale(factor as f32);
                     self.request_redraw();
                 }
             }
