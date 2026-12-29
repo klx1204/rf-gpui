@@ -1357,10 +1357,10 @@ impl WaylandWindowStatePtr {
             } => {
                 let factor = self.state.borrow().surface_factor;
                 let mut configure = InProgressConfigure::toplevel(width, height, &states);
-                configure.size = configure.size.map(|size| {
+                configure.size = configure.size.map(|configured| {
                     size(
-                        px(f32::from(size.width) / factor),
-                        px(f32::from(size.height) / factor),
+                        px(f32::from(configured.width) / factor),
+                        px(f32::from(configured.height) / factor),
                     )
                 });
                 self.state.borrow_mut().in_progress_configure = Some(configure);

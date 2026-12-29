@@ -95,7 +95,7 @@ use crate::linux::{
     modifiers_from_xkb, new_xkb_context, open_uri_internal, read_fd_with_timeout,
     reveal_path_internal,
     wayland::{
-        clipboard::{Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES},
+        clipboard::{Clipboard, DataOffer, FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES, encoded_files},
         cursor::Cursor,
         serial::{ActivationContext, Serial, SerialKind, SerialTracker},
         to_shape,
@@ -1524,7 +1524,7 @@ impl WaylandConnection {
         if state.mouse_focused_window.is_some() || state.keyboard_focused_window.is_some() {
             let mime_types = Clipboard::mime_types(&item);
             #[cfg(feature = "x11")]
-            let x11_files = Clipboard::encoded_files(&item);
+            let x11_files = encoded_files(&item);
             state.clipboard.set(item);
             let Some(serial) = state.serial_tracker.selection_serial() else {
                 log::warn!(
