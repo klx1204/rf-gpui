@@ -454,9 +454,31 @@ impl WgpuContext {
         } else {
             wgpu::Limits::downlevel_defaults()
         };
-        let required_limits = base_limits
-            .using_resolution(adapter.limits())
-            .using_alignment(adapter.limits());
+        let adapter_limits = adapter.limits();
+        let mut required_limits = base_limits
+            .using_resolution(adapter_limits)
+            .using_alignment(adapter_limits);
+        // Older GL drivers (Mesa llvmpipe with OpenGL 3.3) report zero compute
+        // limits. The renderer does not use compute, so clamp these to what the
+        // adapter supports instead of failing device creation.
+        required_limits.max_compute_workgroup_storage_size = required_limits
+            .max_compute_workgroup_storage_size
+            .min(adapter_limits.max_compute_workgroup_storage_size);
+        required_limits.max_compute_invocations_per_workgroup = required_limits
+            .max_compute_invocations_per_workgroup
+            .min(adapter_limits.max_compute_invocations_per_workgroup);
+        required_limits.max_compute_workgroup_size_x = required_limits
+            .max_compute_workgroup_size_x
+            .min(adapter_limits.max_compute_workgroup_size_x);
+        required_limits.max_compute_workgroup_size_y = required_limits
+            .max_compute_workgroup_size_y
+            .min(adapter_limits.max_compute_workgroup_size_y);
+        required_limits.max_compute_workgroup_size_z = required_limits
+            .max_compute_workgroup_size_z
+            .min(adapter_limits.max_compute_workgroup_size_z);
+        required_limits.max_compute_workgroups_per_dimension = required_limits
+            .max_compute_workgroups_per_dimension
+            .min(adapter_limits.max_compute_workgroups_per_dimension);
 
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
