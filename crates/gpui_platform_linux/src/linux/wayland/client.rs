@@ -3023,10 +3023,12 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                     let Some(drag_window) = get_window(&mut state, &surface.id()) else {
                         return;
                     };
-                    let factor = drag_window.surface_factor() as f64;
-                    let uri_read_generation = state
-                        .drag
-                        .begin_uri_read(Point::new((x / factor).into(), (y / factor).into()));
+                    let position: Point<Pixels> = Point::new(x.into(), y.into());
+                    let factor = drag_window.surface_factor();
+                    let uri_read_generation = state.drag.begin_uri_read(Point::new(
+                        px(position.x.as_f32() / factor),
+                        px(position.y.as_f32() / factor),
+                    ));
 
                     const ACTIONS: DndAction = DndAction::Copy;
                     data_offer.set_actions(ACTIONS, ACTIONS);
@@ -3102,15 +3104,16 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                 }
             }
             wl_data_device::Event::Motion { x, y, .. } => {
+                let position: Point<Pixels> = Point::new(x.into(), y.into());
                 let factor = state
                     .drag
                     .window
                     .as_ref()
-                    .map(|window| window.surface_factor() as f64)
+                    .map(|window| window.surface_factor())
                     .unwrap_or(1.0);
                 let Some((drag_window, input)) = state.drag.handle_motion(Point::new(
-                    (x / factor).into(),
-                    (y / factor).into(),
+                    px(position.x.as_f32() / factor),
+                    px(position.y.as_f32() / factor),
                 )) else {
                     return;
                 };

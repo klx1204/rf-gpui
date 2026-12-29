@@ -2615,7 +2615,7 @@ fn update_window(mut state: RefMut<WaylandWindowState>) {
 
             let radii = state
                 .client_corner_radii
-                .map(|radius| px(f32::from(radius) * factor));
+                .map(|radius| px(radius.as_f32() * factor));
             add_rounded_rect(area, radii, |x, y, width, height| {
                 region.add(x, y, width, height);
             });
