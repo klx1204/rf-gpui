@@ -458,27 +458,68 @@ impl WgpuContext {
         let mut required_limits = base_limits
             .using_resolution(adapter_limits.clone())
             .using_alignment(adapter_limits.clone());
-        // Older GL drivers (Mesa llvmpipe with OpenGL 3.3) report zero compute
-        // limits. The renderer does not use compute, so clamp these to what the
-        // adapter supports instead of failing device creation.
-        required_limits.max_compute_workgroup_storage_size = required_limits
-            .max_compute_workgroup_storage_size
-            .min(adapter_limits.max_compute_workgroup_storage_size);
-        required_limits.max_compute_invocations_per_workgroup = required_limits
-            .max_compute_invocations_per_workgroup
-            .min(adapter_limits.max_compute_invocations_per_workgroup);
-        required_limits.max_compute_workgroup_size_x = required_limits
-            .max_compute_workgroup_size_x
-            .min(adapter_limits.max_compute_workgroup_size_x);
-        required_limits.max_compute_workgroup_size_y = required_limits
-            .max_compute_workgroup_size_y
-            .min(adapter_limits.max_compute_workgroup_size_y);
-        required_limits.max_compute_workgroup_size_z = required_limits
-            .max_compute_workgroup_size_z
-            .min(adapter_limits.max_compute_workgroup_size_z);
-        required_limits.max_compute_workgroups_per_dimension = required_limits
-            .max_compute_workgroups_per_dimension
-            .min(adapter_limits.max_compute_workgroups_per_dimension);
+        // Older GL drivers (Mesa llvmpipe with OpenGL 3.3) report zero for some
+        // newer per-stage/storage/compute limits. Clamp every maximum limit to
+        // what the adapter actually supports instead of failing device creation.
+        required_limits.max_texture_dimension_1d = required_limits.max_texture_dimension_1d.min(adapter_limits.max_texture_dimension_1d);
+        required_limits.max_texture_dimension_2d = required_limits.max_texture_dimension_2d.min(adapter_limits.max_texture_dimension_2d);
+        required_limits.max_texture_dimension_3d = required_limits.max_texture_dimension_3d.min(adapter_limits.max_texture_dimension_3d);
+        required_limits.max_texture_array_layers = required_limits.max_texture_array_layers.min(adapter_limits.max_texture_array_layers);
+        required_limits.max_bind_groups = required_limits.max_bind_groups.min(adapter_limits.max_bind_groups);
+        required_limits.max_bind_groups_plus_vertex_buffers = required_limits.max_bind_groups_plus_vertex_buffers.min(adapter_limits.max_bind_groups_plus_vertex_buffers);
+        required_limits.max_bindings_per_bind_group = required_limits.max_bindings_per_bind_group.min(adapter_limits.max_bindings_per_bind_group);
+        required_limits.max_dynamic_uniform_buffers_per_pipeline_layout = required_limits.max_dynamic_uniform_buffers_per_pipeline_layout.min(adapter_limits.max_dynamic_uniform_buffers_per_pipeline_layout);
+        required_limits.max_dynamic_storage_buffers_per_pipeline_layout = required_limits.max_dynamic_storage_buffers_per_pipeline_layout.min(adapter_limits.max_dynamic_storage_buffers_per_pipeline_layout);
+        required_limits.max_sampled_textures_per_shader_stage = required_limits.max_sampled_textures_per_shader_stage.min(adapter_limits.max_sampled_textures_per_shader_stage);
+        required_limits.max_samplers_per_shader_stage = required_limits.max_samplers_per_shader_stage.min(adapter_limits.max_samplers_per_shader_stage);
+        required_limits.max_storage_buffers_per_shader_stage = required_limits.max_storage_buffers_per_shader_stage.min(adapter_limits.max_storage_buffers_per_shader_stage);
+        required_limits.max_storage_buffers_in_vertex_stage = required_limits.max_storage_buffers_in_vertex_stage.min(adapter_limits.max_storage_buffers_in_vertex_stage);
+        required_limits.max_storage_buffers_in_fragment_stage = required_limits.max_storage_buffers_in_fragment_stage.min(adapter_limits.max_storage_buffers_in_fragment_stage);
+        required_limits.max_storage_textures_per_shader_stage = required_limits.max_storage_textures_per_shader_stage.min(adapter_limits.max_storage_textures_per_shader_stage);
+        required_limits.max_storage_textures_in_vertex_stage = required_limits.max_storage_textures_in_vertex_stage.min(adapter_limits.max_storage_textures_in_vertex_stage);
+        required_limits.max_storage_textures_in_fragment_stage = required_limits.max_storage_textures_in_fragment_stage.min(adapter_limits.max_storage_textures_in_fragment_stage);
+        required_limits.max_uniform_buffers_per_shader_stage = required_limits.max_uniform_buffers_per_shader_stage.min(adapter_limits.max_uniform_buffers_per_shader_stage);
+        required_limits.max_binding_array_elements_per_shader_stage = required_limits.max_binding_array_elements_per_shader_stage.min(adapter_limits.max_binding_array_elements_per_shader_stage);
+        required_limits.max_binding_array_acceleration_structure_elements_per_shader_stage = required_limits.max_binding_array_acceleration_structure_elements_per_shader_stage.min(adapter_limits.max_binding_array_acceleration_structure_elements_per_shader_stage);
+        required_limits.max_binding_array_sampler_elements_per_shader_stage = required_limits.max_binding_array_sampler_elements_per_shader_stage.min(adapter_limits.max_binding_array_sampler_elements_per_shader_stage);
+        required_limits.max_uniform_buffer_binding_size = required_limits.max_uniform_buffer_binding_size.min(adapter_limits.max_uniform_buffer_binding_size);
+        required_limits.max_storage_buffer_binding_size = required_limits.max_storage_buffer_binding_size.min(adapter_limits.max_storage_buffer_binding_size);
+        required_limits.max_vertex_buffers = required_limits.max_vertex_buffers.min(adapter_limits.max_vertex_buffers);
+        required_limits.max_buffer_size = required_limits.max_buffer_size.min(adapter_limits.max_buffer_size);
+        required_limits.max_vertex_attributes = required_limits.max_vertex_attributes.min(adapter_limits.max_vertex_attributes);
+        required_limits.max_vertex_buffer_array_stride = required_limits.max_vertex_buffer_array_stride.min(adapter_limits.max_vertex_buffer_array_stride);
+        required_limits.max_inter_stage_shader_variables = required_limits.max_inter_stage_shader_variables.min(adapter_limits.max_inter_stage_shader_variables);
+        required_limits.max_color_attachments = required_limits.max_color_attachments.min(adapter_limits.max_color_attachments);
+        required_limits.max_color_attachment_bytes_per_sample = required_limits.max_color_attachment_bytes_per_sample.min(adapter_limits.max_color_attachment_bytes_per_sample);
+        required_limits.max_compute_workgroup_storage_size = required_limits.max_compute_workgroup_storage_size.min(adapter_limits.max_compute_workgroup_storage_size);
+        required_limits.max_compute_invocations_per_workgroup = required_limits.max_compute_invocations_per_workgroup.min(adapter_limits.max_compute_invocations_per_workgroup);
+        required_limits.max_compute_workgroup_size_x = required_limits.max_compute_workgroup_size_x.min(adapter_limits.max_compute_workgroup_size_x);
+        required_limits.max_compute_workgroup_size_y = required_limits.max_compute_workgroup_size_y.min(adapter_limits.max_compute_workgroup_size_y);
+        required_limits.max_compute_workgroup_size_z = required_limits.max_compute_workgroup_size_z.min(adapter_limits.max_compute_workgroup_size_z);
+        required_limits.max_compute_workgroups_per_dimension = required_limits.max_compute_workgroups_per_dimension.min(adapter_limits.max_compute_workgroups_per_dimension);
+        required_limits.max_immediate_size = required_limits.max_immediate_size.min(adapter_limits.max_immediate_size);
+        required_limits.max_non_sampler_bindings = required_limits.max_non_sampler_bindings.min(adapter_limits.max_non_sampler_bindings);
+        required_limits.max_task_workgroup_total_count = required_limits.max_task_workgroup_total_count.min(adapter_limits.max_task_workgroup_total_count);
+        required_limits.max_task_workgroups_per_dimension = required_limits.max_task_workgroups_per_dimension.min(adapter_limits.max_task_workgroups_per_dimension);
+        required_limits.max_mesh_workgroup_total_count = required_limits.max_mesh_workgroup_total_count.min(adapter_limits.max_mesh_workgroup_total_count);
+        required_limits.max_mesh_workgroups_per_dimension = required_limits.max_mesh_workgroups_per_dimension.min(adapter_limits.max_mesh_workgroups_per_dimension);
+        required_limits.max_task_invocations_per_workgroup = required_limits.max_task_invocations_per_workgroup.min(adapter_limits.max_task_invocations_per_workgroup);
+        required_limits.max_task_invocations_per_dimension = required_limits.max_task_invocations_per_dimension.min(adapter_limits.max_task_invocations_per_dimension);
+        required_limits.max_mesh_invocations_per_workgroup = required_limits.max_mesh_invocations_per_workgroup.min(adapter_limits.max_mesh_invocations_per_workgroup);
+        required_limits.max_mesh_invocations_per_dimension = required_limits.max_mesh_invocations_per_dimension.min(adapter_limits.max_mesh_invocations_per_dimension);
+        required_limits.max_task_payload_size = required_limits.max_task_payload_size.min(adapter_limits.max_task_payload_size);
+        required_limits.max_mesh_output_vertices = required_limits.max_mesh_output_vertices.min(adapter_limits.max_mesh_output_vertices);
+        required_limits.max_mesh_output_primitives = required_limits.max_mesh_output_primitives.min(adapter_limits.max_mesh_output_primitives);
+        required_limits.max_mesh_output_layers = required_limits.max_mesh_output_layers.min(adapter_limits.max_mesh_output_layers);
+        required_limits.max_mesh_multiview_view_count = required_limits.max_mesh_multiview_view_count.min(adapter_limits.max_mesh_multiview_view_count);
+        required_limits.max_blas_primitive_count = required_limits.max_blas_primitive_count.min(adapter_limits.max_blas_primitive_count);
+        required_limits.max_blas_geometry_count = required_limits.max_blas_geometry_count.min(adapter_limits.max_blas_geometry_count);
+        required_limits.max_tlas_instance_count = required_limits.max_tlas_instance_count.min(adapter_limits.max_tlas_instance_count);
+        required_limits.max_acceleration_structures_per_shader_stage = required_limits.max_acceleration_structures_per_shader_stage.min(adapter_limits.max_acceleration_structures_per_shader_stage);
+        required_limits.max_buffers_and_acceleration_structures_per_shader_stage = required_limits.max_buffers_and_acceleration_structures_per_shader_stage.min(adapter_limits.max_buffers_and_acceleration_structures_per_shader_stage);
+        required_limits.max_multiview_view_count = required_limits.max_multiview_view_count.min(adapter_limits.max_multiview_view_count);
+        required_limits.max_ray_dispatch_count = required_limits.max_ray_dispatch_count.min(adapter_limits.max_ray_dispatch_count);
+        required_limits.max_ray_recursion_depth = required_limits.max_ray_recursion_depth.min(adapter_limits.max_ray_recursion_depth);
 
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
