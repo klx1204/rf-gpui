@@ -197,6 +197,9 @@ pub(super) struct WaylandWindowState {
     presentation: PresentationState,
     pending_frame_callback: Option<wl_callback::WlCallback>,
     in_progress_configure: Option<InProgressConfigure>,
+    // Rebuilding the EGL surface detaches the buffer on libmali (UOS 20),
+    // which makes KWin treat an interactive resize as an empty window.
+    defer_surface_resize: bool,
     in_progress_window_controls: Option<WindowControls>,
     window_controls: WindowControls,
     client_inset: Option<Pixels>,
@@ -771,6 +774,7 @@ impl WaylandWindowState {
             tiling: Tiling::default(),
             window_bounds: bounds,
             in_progress_configure: None,
+            defer_surface_resize: false,
             client,
             appearance,
             handle,
@@ -1224,6 +1228,11 @@ impl WaylandWindowStatePtr {
                     state.tiling = configure.tiling;
                     let visibility_changed = state.visibility != configure.visibility;
                     state.visibility = configure.visibility;
+                    // On Mali, resizing the EGL surface detaches the Wayland buffer
+                    // until the next swap. Keep the old buffer attached while the
+                    // user is dragging an edge and let wp_viewport scale it; resize
+                    // the surface once the compositor ends the interactive resize.
+                    state.defer_surface_resize = configure.resizing;
                     // Every configure must be applied: acking one size while submitting
                     // the previous buffer geometry leaves the compositor's interactive
                     // resize out of sync. Redraws are coalesced by the frame loop.
@@ -2222,8 +2231,12 @@ impl PlatformWindow for WaylandWindow {
         }
 
         // Resize the GL swapchain here, after the configure was acknowledged and
-        // committed, so a slow driver call never stalls the resize reply.
-        renderer.update_drawable_size(drawable_size);
+        // committed, so a slow driver call never stalls the resize reply. During
+        // an interactive resize it waits until the compositor sends the final
+        // configure, since libmali detaches the buffer while rebuilding it.
+        if !state.defer_surface_resize {
+            renderer.update_drawable_size(drawable_size);
+        }
 
         // Surface state changed during this GPUI tick is included in this presentation.
         state.redraw_requested = false;
