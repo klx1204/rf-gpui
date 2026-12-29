@@ -197,7 +197,6 @@ pub(super) struct WaylandWindowState {
     presentation: PresentationState,
     pending_frame_callback: Option<wl_callback::WlCallback>,
     in_progress_configure: Option<InProgressConfigure>,
-    resize_throttle: bool,
     in_progress_window_controls: Option<WindowControls>,
     window_controls: WindowControls,
     client_inset: Option<Pixels>,
@@ -772,7 +771,6 @@ impl WaylandWindowState {
             tiling: Tiling::default(),
             window_bounds: bounds,
             in_progress_configure: None,
-            resize_throttle: false,
             client,
             appearance,
             handle,
@@ -1051,7 +1049,6 @@ impl WaylandWindowStatePtr {
     pub(crate) fn frame(&self, signal_at: Option<Instant>, signal_source: FrameRequestSource) {
         self.frame_loop.set(FrameLoop::Ticking);
         let mut state = self.state.borrow_mut();
-        state.resize_throttle = false;
         // GPUI may throttle this tick without calling draw, so leave the request
         // latched until a draw actually reaches the renderer.
         let force_render = state.redraw_requested;
@@ -1227,28 +1224,22 @@ impl WaylandWindowStatePtr {
                     state.tiling = configure.tiling;
                     let visibility_changed = state.visibility != configure.visibility;
                     state.visibility = configure.visibility;
-                    // Limit interactive resizes to once per vblank
-                    let throttled = configure.resizing && state.resize_throttle;
-                    if throttled {
-                        state.surface_state.ack_configure(serial);
-                    } else {
-                        if configure.resizing {
-                            state.resize_throttle = true;
+                    // Every configure must be applied: acking one size while submitting
+                    // the previous buffer geometry leaves the compositor's interactive
+                    // resize out of sync. Redraws are coalesced by the frame loop.
+                    if !configure.fullscreen && !configure.maximized {
+                        if state.surface_state.xdg_surface().is_some() {
+                            // Only xdg sizes describe window geometry excluding client insets.
+                            configure.size = configure.windowed_size(
+                                state.inset(),
+                                was_maximized.then_some(state.window_bounds.size),
+                            );
                         }
-                        if !configure.fullscreen && !configure.maximized {
-                            if state.surface_state.xdg_surface().is_some() {
-                                // Only xdg sizes describe window geometry excluding client insets.
-                                configure.size = configure.windowed_size(
-                                    state.inset(),
-                                    was_maximized.then_some(state.window_bounds.size),
-                                );
-                            }
-                            if let Some(size) = configure.size {
-                                state.window_bounds = Bounds {
-                                    origin: Point::default(),
-                                    size,
-                                };
-                            }
+                        if let Some(size) = configure.size {
+                            state.window_bounds = Bounds {
+                                origin: Point::default(),
+                                size,
+                            };
                         }
                     }
                     let resized = configure.size.is_some_and(|size| size != state.bounds.size);
@@ -1256,14 +1247,11 @@ impl WaylandWindowStatePtr {
                     if visibility_changed {
                         self.report_visibility(configure.visibility);
                     }
-                    if !throttled && let Some(size) = configure.size {
+                    if let Some(size) = configure.size {
                         self.resize(size);
                     }
                     if fullscreen_changed {
                         self.notify_resize();
-                    }
-                    if throttled {
-                        return;
                     }
                     // Same-size mode changes skip the resize callback, so report them as a move.
                     if mode_changed && !resized && !fullscreen_changed {
@@ -1299,6 +1287,10 @@ impl WaylandWindowStatePtr {
             if initial_configure {
                 self.frame(None, FrameRequestSource::NativeCallback);
             } else {
+                // Reply to the configure without waiting for the next frame to be
+                // rendered. A slow frame must not leave the compositor without an
+                // acknowledged size during an interactive resize.
+                self.state.borrow().surface.commit();
                 self.request_redraw();
             }
         }
@@ -1595,10 +1587,9 @@ impl WaylandWindowStatePtr {
             if let Some(scale) = scale {
                 state.scale = scale;
             }
-            let device_bounds = state.bounds.to_device_pixels(state.scale);
-            if let Some(renderer) = &mut state.renderer {
-                renderer.update_drawable_size(device_bounds.size);
-            }
+            // The swapchain is reconfigured at the start of the next draw, not here:
+            // on Mali this can block the driver and detach the surface buffer from
+            // the compositor, which must not happen before the configure is acked.
             (state.bounds.size, state.scale, state.surface_factor)
         };
 
@@ -1655,10 +1646,7 @@ impl WaylandWindowStatePtr {
                     layer.surface_factor = new_factor;
                 }
             }
-            let device_bounds = state.bounds.to_device_pixels(state.scale);
-            if let Some(renderer) = &mut state.renderer {
-                renderer.update_drawable_size(device_bounds.size);
-            }
+            // Reconfigured by the next draw, after the new scale is committed.
             (state.bounds.size, state.surface_factor)
         };
 
@@ -2206,6 +2194,7 @@ impl PlatformWindow for WaylandWindow {
     fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
         let mut state = self.borrow_mut();
         let state = &mut *state;
+        let drawable_size = state.bounds.to_device_pixels(state.scale).size;
         let Some(renderer) = &mut state.renderer else {
             return gpui::DrawOutcome::Presented;
         };
@@ -2231,6 +2220,10 @@ impl PlatformWindow for WaylandWindow {
             state.redraw_requested = true;
             return gpui::DrawOutcome::Presented;
         }
+
+        // Resize the GL swapchain here, after the configure was acknowledged and
+        // committed, so a slow driver call never stalls the resize reply.
+        renderer.update_drawable_size(drawable_size);
 
         // Surface state changed during this GPUI tick is included in this presentation.
         state.redraw_requested = false;
