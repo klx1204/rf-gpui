@@ -1216,6 +1216,7 @@ impl WaylandWindowStatePtr {
                     }
                 }
             }
+            let mut preview_size = None;
             {
                 let mut state = self.state.borrow_mut();
 
@@ -1229,10 +1230,12 @@ impl WaylandWindowStatePtr {
                     let visibility_changed = state.visibility != configure.visibility;
                     state.visibility = configure.visibility;
                     // On Mali, resizing the EGL surface detaches the Wayland buffer
-                    // until the next swap. Keep the old buffer attached while the
-                    // user is dragging an edge and let wp_viewport scale it; resize
-                    // the surface once the compositor ends the interactive resize.
-                    state.defer_surface_resize = configure.resizing;
+                    // until the next swap. Keep the old buffer attached and the
+                    // layout frozen while the user drags an edge, update only the
+                    // xdg geometry and viewport, and resize once the compositor
+                    // ends the interactive resize.
+                    let interactive = configure.resizing;
+                    state.defer_surface_resize = interactive;
                     // Every configure must be applied: acking one size while submitting
                     // the previous buffer geometry leaves the compositor's interactive
                     // resize out of sync. Redraws are coalesced by the frame loop.
@@ -1245,10 +1248,14 @@ impl WaylandWindowStatePtr {
                             );
                         }
                         if let Some(size) = configure.size {
-                            state.window_bounds = Bounds {
-                                origin: Point::default(),
-                                size,
-                            };
+                            if interactive {
+                                preview_size = Some(size);
+                            } else {
+                                state.window_bounds = Bounds {
+                                    origin: Point::default(),
+                                    size,
+                                };
+                            }
                         }
                     }
                     let resized = configure.size.is_some_and(|size| size != state.bounds.size);
@@ -1256,7 +1263,7 @@ impl WaylandWindowStatePtr {
                     if visibility_changed {
                         self.report_visibility(configure.visibility);
                     }
-                    if let Some(size) = configure.size {
+                    if !interactive && let Some(size) = configure.size {
                         self.resize(size);
                     }
                     if fullscreen_changed {
@@ -1276,8 +1283,12 @@ impl WaylandWindowStatePtr {
             state.surface_state.ack_configure(serial);
 
             let factor = state.surface_factor;
+            let geometry_size = preview_size.unwrap_or(state.bounds.size);
             let window_geometry = inset_by_tiling(
-                state.bounds.map_origin(|_| px(0.0)),
+                Bounds {
+                    origin: Point::default(),
+                    size: geometry_size,
+                },
                 state.inset(),
                 state.tiling,
             )
@@ -1290,6 +1301,15 @@ impl WaylandWindowStatePtr {
                 window_geometry.size.width,
                 window_geometry.size.height,
             );
+            if let Some(viewport) = &state.viewport {
+                // During an interactive resize this scales the still-attached old
+                // buffer to the new window surface; the final configure restores it
+                // to the layout size.
+                viewport.set_destination(
+                    (f32::from(geometry_size.width) * factor).round() as i32,
+                    (f32::from(geometry_size.height) * factor).round() as i32,
+                );
+            }
 
             let initial_configure = self.frame_loop.get() == FrameLoop::Unconfigured;
             update_window(state);
@@ -1300,7 +1320,9 @@ impl WaylandWindowStatePtr {
                 // rendered. A slow frame must not leave the compositor without an
                 // acknowledged size during an interactive resize.
                 self.state.borrow().surface.commit();
-                self.request_redraw();
+                if preview_size.is_none() {
+                    self.request_redraw();
+                }
             }
         }
     }
