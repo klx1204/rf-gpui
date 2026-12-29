@@ -907,8 +907,10 @@ impl WgpuContext {
         // GL 3.3 drivers (Mesa llvmpipe) cannot compile the storage-buffer shaders
         // (Naga needs GLSL 430/GLES 3.1 for them; wgpu-hal also reports the new
         // per-stage storage limits as 0). Use the WebGL2/texture instance path.
-        !gl_supports_instance_buffers(adapter.get_downlevel_capabilities().flags)
-            || adapter.limits().max_storage_buffers_in_vertex_stage == 0
+        let flags = adapter.get_downlevel_capabilities().flags;
+        !gl_supports_instance_buffers(flags)
+            || !flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
+            || adapter.limits().max_storage_textures_per_shader_stage == 0
     }
 
     pub fn supports_dual_source_blending(&self) -> bool {
