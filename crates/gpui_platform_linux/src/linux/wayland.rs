@@ -5,6 +5,8 @@ mod display;
 mod popup;
 mod serial;
 mod window;
+#[cfg(feature = "x11")]
+mod x11_file_clipboard;
 
 /// Contains Types for configuring layer_shell surfaces.
 mod layer_shell;

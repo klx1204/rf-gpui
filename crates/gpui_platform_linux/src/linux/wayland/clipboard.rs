@@ -2,6 +2,7 @@ use std::{
     fs::File,
     io::{ErrorKind, Write},
     os::fd::{AsRawFd, BorrowedFd, OwnedFd},
+    path::PathBuf,
 };
 
 use calloop::{LoopHandle, PostAction};
@@ -10,17 +11,80 @@ use wayland_client::{Connection, protocol::wl_data_offer::WlDataOffer};
 use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1;
 
 use crate::linux::platform::{PIPE_READ_TIMEOUT, clipboard_image, read_fd_with_timeout};
-use gpui::{ClipboardImagePreferences, ClipboardItem, Image, ImageFormat};
+use gpui::{
+    ClipboardEntry, ClipboardImagePreferences, ClipboardItem, ClipboardString, ExternalPaths,
+    Image, ImageFormat,
+};
 
 /// Text mime types that we'll offer to other programs.
 pub(crate) const TEXT_MIME_TYPES: [&str; 3] =
     ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
 pub(crate) const FILE_LIST_MIME_TYPE: &str = "text/uri-list";
+pub(crate) const GNOME_COPIED_FILES: &str = "x-special/gnome-copied-files";
+pub(crate) const KDE_CUT_SELECTION: &str = "application/x-kde-cutselection";
+const MOZ_URL: &str = "text/x-moz-url";
 
 /// Text mime types that we'll accept from other programs.
 pub(crate) const ALLOWED_TEXT_MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "UTF8_STRING"];
 
 const MAX_IMAGE_READ_ATTEMPTS: usize = 9;
+
+fn item_paths_and_cut(item: &ClipboardItem) -> Option<(Vec<PathBuf>, bool)> {
+    let paths: Vec<PathBuf> = item.entries().iter().find_map(|entry| match entry {
+        ClipboardEntry::ExternalPaths(paths) => Some(paths.0.iter().cloned().collect()),
+        _ => None,
+    })?;
+    if paths.is_empty() {
+        return None;
+    }
+    let cut = item.entries().iter().any(|entry| match entry {
+        ClipboardEntry::String(string) => {
+            string.metadata.as_deref().is_some_and(|metadata| metadata == "cut")
+        }
+        _ => false,
+    });
+    Some((paths, cut))
+}
+
+/// The MIME payloads for a clipboard item holding files: GNOME's list, the URI list
+/// (plus Dolphin's cut marker) and the paths as text.
+pub(crate) fn encoded_files(item: &ClipboardItem) -> Option<Vec<(String, Vec<u8>)>> {
+    let (paths, cut) = item_paths_and_cut(item)?;
+    let uris: Vec<String> = paths
+        .iter()
+        .filter_map(|path| url::Url::from_file_path(path).ok())
+        .map(|url| url.to_string())
+        .collect();
+    if uris.is_empty() {
+        return None;
+    }
+    let mut gnome = String::from(if cut { "cut" } else { "copy" });
+    for uri in &uris {
+        gnome.push('\n');
+        gnome.push_str(uri);
+    }
+    let mut uri_list = String::new();
+    for uri in &uris {
+        uri_list.push_str(uri);
+        uri_list.push_str("\r\n");
+    }
+    let text = paths
+        .iter()
+        .map(|path| path.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut encoded = vec![
+        (GNOME_COPIED_FILES.to_owned(), gnome.into_bytes()),
+        (FILE_LIST_MIME_TYPE.to_owned(), uri_list.into_bytes()),
+    ];
+    if cut {
+        encoded.push((KDE_CUT_SELECTION.to_owned(), b"1".to_vec()));
+    }
+    for mime in TEXT_MIME_TYPES {
+        encoded.push((mime.to_owned(), text.as_bytes().to_vec()));
+    }
+    Some(encoded)
+}
 
 pub(crate) struct Clipboard {
     connection: Connection,
@@ -119,6 +183,53 @@ impl<T: ReceiveData> DataOffer<T> {
         Some(ClipboardItem::new_string(result))
     }
 
+    fn read_files(&self, connection: &Connection) -> Option<ClipboardItem> {
+        let mime = if self.has_mime_type(GNOME_COPIED_FILES) {
+            GNOME_COPIED_FILES
+        } else if self.has_mime_type(FILE_LIST_MIME_TYPE) && !self.has_mime_type(MOZ_URL) {
+            FILE_LIST_MIME_TYPE
+        } else {
+            return None;
+        };
+        let bytes = self.read_bytes(connection, mime)?;
+        let text = String::from_utf8(bytes).ok()?;
+        let lines: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .collect();
+        let mut cut = false;
+        let uri_lines = if mime == GNOME_COPIED_FILES {
+            let first = *lines.first()?;
+            cut = first == "cut";
+            &lines[1..]
+        } else {
+            &lines[..]
+        };
+        let paths: Vec<PathBuf> = uri_lines
+            .iter()
+            .filter_map(|line| url::Url::parse(line).ok())
+            .filter_map(|url| url.to_file_path().ok())
+            .collect();
+        if paths.is_empty() {
+            return None;
+        }
+        let text = paths
+            .iter()
+            .map(|path| path.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("\n");
+        Some(ClipboardItem {
+            entries: vec![
+                ClipboardEntry::ExternalPaths(ExternalPaths(paths.into_iter().collect())),
+                ClipboardEntry::String(ClipboardString {
+                    text,
+                    metadata: Some(if cut { "cut" } else { "copy" }.to_owned()),
+                }),
+            ],
+        })
+    }
+
     fn read_image(
         &self,
         connection: &Connection,
@@ -184,8 +295,11 @@ impl Clipboard {
         self.self_mime.clone()
     }
 
-    /// The mime types to offer for `item`: its image's, then text.
+    /// The mime types to offer for `item`: its files, image or text.
     pub(super) fn mime_types(item: &ClipboardItem) -> Vec<String> {
+        if let Some(files) = encoded_files(item) {
+            return files.into_iter().map(|(mime, _)| mime).collect();
+        }
         let mut types = Vec::new();
         if let Some(image) = clipboard_image(item) {
             types.push(image.format.mime_type().to_string());
@@ -200,7 +314,11 @@ impl Clipboard {
         let Some(contents) = self.contents.as_ref() else {
             return;
         };
-        if let Some(image) = clipboard_image(contents)
+        if let Some(files) = encoded_files(contents)
+            && let Some((_, bytes)) = files.iter().find(|(mime, _)| *mime == mime_type)
+        {
+            self.send_bytes(fd, bytes.clone());
+        } else if let Some(image) = clipboard_image(contents)
             && image.format.mime_type() == mime_type
         {
             self.send_bytes(fd, image.bytes.clone());
@@ -240,7 +358,8 @@ impl Clipboard {
         }
 
         let item = offer
-            .read_text(&self.connection)
+            .read_files(&self.connection)
+            .or_else(|| offer.read_text(&self.connection))
             .or_else(|| offer.read_image(&self.connection, preferences))?;
 
         self.cached_read = Some(item.clone());

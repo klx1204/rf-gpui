@@ -99,7 +99,7 @@ use crate::linux::{
         cursor::Cursor,
         serial::{ActivationContext, Serial, SerialKind, SerialTracker},
         to_shape,
-        window::WaylandWindow,
+        window::{WaylandWindow, effective_ui_scale},
     },
     xdg_desktop_portal::{Event as XDPEvent, XDPEventSource},
 };
@@ -131,13 +131,13 @@ struct ImeCursorRectangle {
     height: i32,
 }
 
-impl From<Bounds<Pixels>> for ImeCursorRectangle {
-    fn from(bounds: Bounds<Pixels>) -> Self {
+impl ImeCursorRectangle {
+    fn from_bounds(bounds: Bounds<Pixels>, factor: f32) -> Self {
         Self {
-            x: bounds.origin.x.as_f32() as i32,
-            y: bounds.origin.y.as_f32() as i32,
-            width: bounds.size.width.as_f32() as i32,
-            height: bounds.size.height.as_f32() as i32,
+            x: (bounds.origin.x.as_f32() * factor) as i32,
+            y: (bounds.origin.y.as_f32() * factor) as i32,
+            width: (bounds.size.width.as_f32() * factor) as i32,
+            height: (bounds.size.height.as_f32() * factor) as i32,
         }
     }
 }
@@ -173,8 +173,9 @@ fn update_ime_cursor_rectangle(
     text_input: &impl ImeCursorRectangleSink,
     last_ime_cursor_rectangle: &mut Option<ImeCursorRectangle>,
     bounds: Bounds<Pixels>,
+    factor: f32,
 ) {
-    let cursor_rectangle = ImeCursorRectangle::from(bounds);
+    let cursor_rectangle = ImeCursorRectangle::from_bounds(bounds, factor);
     if *last_ime_cursor_rectangle == Some(cursor_rectangle) {
         return;
     }
@@ -188,12 +189,16 @@ fn set_ime_cursor_rectangle_after_done(
     text_input: &impl ImeCursorRectangleSink,
     last_ime_cursor_rectangle: &mut Option<ImeCursorRectangle>,
     bounds: Bounds<Pixels>,
+    factor: f32,
     should_commit: bool,
 ) {
     if should_commit {
-        update_ime_cursor_rectangle(text_input, last_ime_cursor_rectangle, bounds);
+        update_ime_cursor_rectangle(text_input, last_ime_cursor_rectangle, bounds, factor);
     } else {
-        set_ime_cursor_rectangle(text_input, ImeCursorRectangle::from(bounds));
+        set_ime_cursor_rectangle(
+            text_input,
+            ImeCursorRectangle::from_bounds(bounds, factor),
+        );
     }
 }
 
@@ -740,7 +745,8 @@ impl WaylandClientStatePtr {
         if let Some(window) = state.keyboard_focused_window.clone() {
             drop(state);
             if let Some(area) = window.get_ime_area() {
-                let area = ImeCursorRectangle::from(area);
+                let factor = window.surface_factor();
+                let area = ImeCursorRectangle::from_bounds(area, factor);
                 set_ime_cursor_rectangle(&text_input, area);
                 cursor_rectangle = Some(area);
             }
@@ -776,7 +782,17 @@ impl WaylandClientStatePtr {
         let Some(text_input) = state.text_input.clone() else {
             return;
         };
-        update_ime_cursor_rectangle(&text_input, &mut state.last_ime_cursor_rectangle, bounds);
+        let factor = state
+            .keyboard_focused_window
+            .as_ref()
+            .map(|window| window.surface_factor())
+            .unwrap_or(1.0);
+        update_ime_cursor_rectangle(
+            &text_input,
+            &mut state.last_ime_cursor_rectangle,
+            bounds,
+            factor,
+        );
     }
 
     fn handle_keyboard_layout_change(&self) {
@@ -1304,7 +1320,9 @@ impl WaylandConnection {
                 Rc::new(WaylandDisplay {
                     id: id.clone(),
                     name: output.name.clone(),
-                    bounds: output.bounds.to_pixels(output.scale as f32),
+                    bounds: output
+                        .bounds
+                        .to_pixels(effective_ui_scale(output.scale as f32)),
                     refresh_interval: output.refresh_interval,
                 }) as Rc<dyn PlatformDisplay>
             })
@@ -1505,6 +1523,8 @@ impl WaylandConnection {
         };
         if state.mouse_focused_window.is_some() || state.keyboard_focused_window.is_some() {
             let mime_types = Clipboard::mime_types(&item);
+            #[cfg(feature = "x11")]
+            let x11_files = Clipboard::encoded_files(&item);
             state.clipboard.set(item);
             let Some(serial) = state.serial_tracker.selection_serial() else {
                 log::warn!(
@@ -1519,6 +1539,11 @@ impl WaylandConnection {
             }
             data_source.offer(state.clipboard.self_mime());
             data_device.set_selection(Some(&data_source), serial.as_raw());
+            #[cfg(feature = "x11")]
+            match x11_files {
+                Some(files) => super::x11_file_clipboard::set_files(files),
+                None => super::x11_file_clipboard::clear(),
+            }
         }
     }
 
@@ -2406,6 +2431,7 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
                             text_input,
                             &mut state.last_ime_cursor_rectangle,
                             area,
+                            window.surface_factor(),
                             last_serial.as_raw() == serial,
                         );
                     }
@@ -2476,7 +2502,13 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 surface_y,
                 ..
             } => {
-                let position = point(px(surface_x as f32), px(surface_y as f32));
+                let factor = get_window(&mut state, &surface.id())
+                    .map(|window| window.surface_factor())
+                    .unwrap_or(1.0);
+                let position = point(
+                    px(surface_x as f32 / factor),
+                    px(surface_y as f32 / factor),
+                );
                 state.serial_tracker.update(SerialKind::MouseEnter, serial);
                 state.mouse_location = Some(position);
                 state.button_pressed = None;
@@ -2536,7 +2568,15 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 if state.mouse_focused_window.is_none() {
                     return;
                 }
-                state.mouse_location = Some(point(px(surface_x as f32), px(surface_y as f32)));
+                let factor = state
+                    .mouse_focused_window
+                    .as_ref()
+                    .map(|window| window.surface_factor())
+                    .unwrap_or(1.0);
+                state.mouse_location = Some(point(
+                    px(surface_x as f32 / factor),
+                    px(surface_y as f32 / factor),
+                ));
                 state.restore_cursor_after_hide();
 
                 if let Some(window) = state.mouse_focused_window.clone() {
@@ -2983,8 +3023,10 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                     let Some(drag_window) = get_window(&mut state, &surface.id()) else {
                         return;
                     };
-                    let uri_read_generation =
-                        state.drag.begin_uri_read(Point::new(x.into(), y.into()));
+                    let factor = drag_window.surface_factor() as f64;
+                    let uri_read_generation = state
+                        .drag
+                        .begin_uri_read(Point::new((x / factor).into(), (y / factor).into()));
 
                     const ACTIONS: DndAction = DndAction::Copy;
                     data_offer.set_actions(ACTIONS, ACTIONS);
@@ -3060,9 +3102,16 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                 }
             }
             wl_data_device::Event::Motion { x, y, .. } => {
-                let Some((drag_window, input)) =
-                    state.drag.handle_motion(Point::new(x.into(), y.into()))
-                else {
+                let factor = state
+                    .drag
+                    .window
+                    .as_ref()
+                    .map(|window| window.surface_factor() as f64)
+                    .unwrap_or(1.0);
+                let Some((drag_window, input)) = state.drag.handle_motion(Point::new(
+                    (x / factor).into(),
+                    (y / factor).into(),
+                )) else {
                     return;
                 };
                 drop(state);
@@ -3572,14 +3621,14 @@ mod tests {
         let initial_bounds = ime_cursor_bounds(10.0);
         let updated_bounds = ime_cursor_bounds(20.0);
 
-        update_ime_cursor_rectangle(&text_input, &mut last_ime_cursor_rectangle, initial_bounds);
+        update_ime_cursor_rectangle(&text_input, &mut last_ime_cursor_rectangle, initial_bounds, 1.0);
         set_ime_cursor_rectangle_after_done(
             &text_input,
             &mut last_ime_cursor_rectangle,
             updated_bounds,
             true,
         );
-        update_ime_cursor_rectangle(&text_input, &mut last_ime_cursor_rectangle, updated_bounds);
+        update_ime_cursor_rectangle(&text_input, &mut last_ime_cursor_rectangle, updated_bounds, 1.0);
 
         assert_eq!(text_input.commit_count.get(), 2);
         assert_eq!(text_input.cursor_rectangles.borrow().len(), 2);
@@ -3591,7 +3640,7 @@ mod tests {
         let mut last_ime_cursor_rectangle = None;
         let bounds = ime_cursor_bounds(10.0);
 
-        update_ime_cursor_rectangle(&text_input, &mut last_ime_cursor_rectangle, bounds);
+        update_ime_cursor_rectangle(&text_input, &mut last_ime_cursor_rectangle, bounds, 1.0);
         set_ime_cursor_rectangle_after_done(
             &text_input,
             &mut last_ime_cursor_rectangle,
@@ -3612,11 +3661,13 @@ mod tests {
             &text_input,
             &mut last_ime_cursor_rectangle,
             ime_cursor_bounds(10.25),
+            1.0,
         );
         update_ime_cursor_rectangle(
             &text_input,
             &mut last_ime_cursor_rectangle,
             ime_cursor_bounds(10.75),
+            1.0,
         );
 
         assert_eq!(text_input.commit_count.get(), 1);

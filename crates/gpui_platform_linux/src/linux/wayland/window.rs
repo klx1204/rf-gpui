@@ -48,6 +48,61 @@ use gpui::{
 };
 use gpui_renderer_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig, wgpu};
 
+const RUSTYFILES_UI_SCALE_ENV: &str = "RUSTYFILES_UI_SCALE";
+
+fn valid_ui_scale(scale: f32) -> bool {
+    scale.is_finite() && (0.5..=4.0).contains(&scale)
+}
+
+fn parse_ui_scale(value: &str) -> Option<f32> {
+    let scale = value.trim().trim_matches('"').parse::<f32>().ok()?;
+    valid_ui_scale(scale).then_some(scale)
+}
+
+/// The desktop UI scale on Wayland.
+///
+/// Some sessions (Deepin/UOS on KWin) leave wl_output.scale at 1 and report
+/// preferred_scale 1.0 while the desktop scales Qt/X11 apps through environment
+/// variables (e.g. 175 %). When the compositor says 1.0, use that environment
+/// scale; a real compositor scale always wins. `RUSTYFILES_UI_SCALE` overrides.
+pub(super) fn effective_ui_scale(compositor_scale: f32) -> f32 {
+    if let Some(scale) = std::env::var(RUSTYFILES_UI_SCALE_ENV)
+        .ok()
+        .and_then(|value| parse_ui_scale(&value))
+    {
+        return scale;
+    }
+    if (compositor_scale - 1.0).abs() > 0.001 {
+        return compositor_scale;
+    }
+    let scale = std::env::var("QT_SCREEN_SCALE_FACTORS")
+        .ok()
+        .and_then(|value| value.split([';', ',']).find_map(parse_ui_scale))
+        .or_else(|| {
+            std::env::var("QT_SCALE_FACTOR")
+                .ok()
+                .and_then(|value| parse_ui_scale(&value))
+        })
+        .or_else(|| {
+            std::env::var("QT_WAYLAND_FORCE_DPI")
+                .ok()
+                .and_then(|value| value.trim().parse::<f32>().ok())
+                .filter(|dpi| dpi.is_finite() && *dpi > 0.0)
+                .map(|dpi| dpi / 96.0)
+                .filter(|scale| valid_ui_scale(*scale))
+        })
+        .unwrap_or(1.0);
+    if (scale - 1.0).abs() > 0.001 {
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            log::info!(
+                "Using desktop UI scale factor {scale} (compositor reported {compositor_scale})"
+            );
+        }
+    }
+    scale
+}
+
 #[derive(Default)]
 pub(crate) struct Callbacks {
     request_frame: Option<Box<dyn FnMut(RequestFrameOptions)>>,
@@ -122,6 +177,9 @@ pub(super) struct WaylandWindowState {
     renderer: Option<WgpuRenderer>,
     bounds: Bounds<Pixels>,
     scale: f32,
+    compositor_scale: f32,
+    /// Wayland surface-local units per GPUI logical pixel (`scale / compositor_scale`).
+    surface_factor: f32,
     input_handler: Option<PlatformInputHandler>,
     decorations: WindowDecorations,
     background_appearance: WindowBackgroundAppearance,
@@ -161,6 +219,7 @@ impl WaylandSurfaceState {
         parent: Option<WaylandWindowStatePtr>,
         popup_grab: Option<(u32, wl_seat::WlSeat)>,
         target_output: Option<wl_output::WlOutput>,
+        surface_factor: f32,
     ) -> anyhow::Result<Self> {
         // For layer_shell windows, create a layer surface instead of an xdg surface
         if let WindowKind::LayerShell(options) = &params.kind {
@@ -184,15 +243,17 @@ impl WaylandSurfaceState {
 
             if let Some(margin) = options.margin {
                 layer_surface.set_margin(
-                    f32::from(margin.0) as i32,
-                    f32::from(margin.1) as i32,
-                    f32::from(margin.2) as i32,
-                    f32::from(margin.3) as i32,
+                    (f32::from(margin.0) * surface_factor).round() as i32,
+                    (f32::from(margin.1) * surface_factor).round() as i32,
+                    (f32::from(margin.2) * surface_factor).round() as i32,
+                    (f32::from(margin.3) * surface_factor).round() as i32,
                 )
             }
 
             if let Some(exclusive_zone) = options.exclusive_zone {
-                layer_surface.set_exclusive_zone(f32::from(exclusive_zone) as i32);
+                layer_surface.set_exclusive_zone(
+                    (f32::from(exclusive_zone) * surface_factor).round() as i32,
+                );
             }
 
             if let Some(exclusive_edge) = options.exclusive_edge {
@@ -204,6 +265,7 @@ impl WaylandSurfaceState {
                     layer_surface,
                     options.anchor,
                     params.window_bounds.get_bounds().size,
+                    surface_factor,
                 ),
             ));
         }
@@ -218,6 +280,7 @@ impl WaylandSurfaceState {
                 options,
                 params.window_bounds.get_bounds().size,
                 parent.window_geometry(),
+                surface_factor,
             );
 
             let xdg_surface = globals
@@ -299,7 +362,10 @@ impl WaylandSurfaceState {
         };
 
         if let Some(size) = params.window_min_size {
-            toplevel.set_min_size(f32::from(size.width) as i32, f32::from(size.height) as i32);
+            toplevel.set_min_size(
+                (f32::from(size.width) * surface_factor).round().max(1.0) as i32,
+                (f32::from(size.height) * surface_factor).round().max(1.0) as i32,
+            );
         }
 
         // Attempt to set up window decorations based on the requested configuration
@@ -331,6 +397,7 @@ pub(super) struct WaylandLayerSurfaceState {
     anchor: Anchor,
     /// Last `set_size` request in protocol units. A zero axis is left to the compositor.
     requested_size: Size<u32>,
+    surface_factor: f32,
 }
 
 impl WaylandLayerSurfaceState {
@@ -338,30 +405,37 @@ impl WaylandLayerSurfaceState {
         layer_surface: zwlr_layer_surface_v1::ZwlrLayerSurfaceV1,
         anchor: Anchor,
         size: Size<Pixels>,
+        surface_factor: f32,
     ) -> Self {
         let mut layer = Self {
             layer_surface,
             anchor,
             requested_size: Size::default(),
+            surface_factor,
         };
         layer.request_size(size);
         layer
     }
 
     fn request_size(&mut self, size: Size<Pixels>) {
-        let size = size.map(|dimension| f32::from(dimension) as u32);
+        let size = size.map(|dimension| {
+            (f32::from(dimension) * self.surface_factor)
+                .round()
+                .max(1.0) as u32
+        });
         self.requested_size = size;
         self.layer_surface.set_size(size.width, size.height);
     }
 
     fn configured_size(&self, width: u32, height: u32, current: Size<Pixels>) -> Size<Pixels> {
-        fn resolve_axis(requested: u32, suggested: u32, current: Pixels) -> Pixels {
+        let factor = self.surface_factor;
+        let resolve_axis = |requested: u32, suggested: u32, current: Pixels| -> Pixels {
             match (requested, suggested) {
                 (0, 0) => current,
-                (0, suggested) => px(suggested as f32),
-                (requested, _) => px(requested as f32),
+                (0, suggested) => px(suggested as f32 / factor),
+                (requested, _) => px(requested as f32 / factor),
             }
-        }
+        };
 
         size(
             resolve_axis(self.requested_size.width, width, current.width),
@@ -383,12 +457,13 @@ fn build_popup_positioner(
     options: &PopupOptions,
     size: Size<Pixels>,
     parent_geometry: Bounds<Pixels>,
+    surface_factor: f32,
 ) -> xdg_positioner::XdgPositioner {
     let positioner = globals.wm_base.create_positioner(&globals.qh, ());
     // A zero or negative size is a protocol error.
     positioner.set_size(
-        f32::from(size.width).max(1.0) as i32,
-        f32::from(size.height).max(1.0) as i32,
+        (f32::from(size.width) * surface_factor).round().max(1.0) as i32,
+        (f32::from(size.height) * surface_factor).round().max(1.0) as i32,
     );
 
     // The protocol wants the anchor rect relative to the parent's window geometry, while
@@ -411,10 +486,10 @@ fn build_popup_positioner(
         .max(&(top_left + one));
     let anchor_rect = Bounds::from_corners(top_left, bottom_right);
     positioner.set_anchor_rect(
-        f32::from(anchor_rect.origin.x) as i32,
-        f32::from(anchor_rect.origin.y) as i32,
-        f32::from(anchor_rect.size.width) as i32,
-        f32::from(anchor_rect.size.height) as i32,
+        (f32::from(anchor_rect.origin.x) * surface_factor).round() as i32,
+        (f32::from(anchor_rect.origin.y) * surface_factor).round() as i32,
+        (f32::from(anchor_rect.size.width) * surface_factor).round() as i32,
+        (f32::from(anchor_rect.size.height) * surface_factor).round() as i32,
     );
 
     positioner.set_anchor(super::popup::wayland_anchor(options.anchor));
@@ -423,8 +498,8 @@ fn build_popup_positioner(
         options.constraint_adjustment,
     ));
     positioner.set_offset(
-        f32::from(options.offset.x) as i32,
-        f32::from(options.offset.y) as i32,
+        (f32::from(options.offset.x) * surface_factor).round() as i32,
+        (f32::from(options.offset.y) * surface_factor).round() as i32,
     );
     positioner
 }
@@ -502,6 +577,7 @@ impl WaylandSurfaceState {
         globals: &Globals,
         size: Size<Pixels>,
         parent_geometry: Bounds<Pixels>,
+        surface_factor: f32,
     ) {
         if let WaylandSurfaceState::Popup(WaylandPopupSurfaceState {
             xdg_popup,
@@ -514,7 +590,8 @@ impl WaylandSurfaceState {
             let token = next_reposition_token.get();
             next_reposition_token.set(token.wrapping_add(1));
 
-            let positioner = build_popup_positioner(globals, options, size, parent_geometry);
+            let positioner =
+                build_popup_positioner(globals, options, size, parent_geometry, surface_factor);
             xdg_popup.reposition(&positioner, token);
             positioner.destroy();
         }
@@ -626,6 +703,9 @@ impl WaylandWindowState {
                 .size
                 .map(|dimension| px(f32::from(dimension).max(1.0)));
         }
+        let compositor_scale = 1.0_f32;
+        let scale = effective_ui_scale(compositor_scale);
+        let surface_factor = scale / compositor_scale;
         let renderer = {
             let raw_window = RawWindow {
                 window: surface.id().as_ptr().cast::<c_void>(),
@@ -637,10 +717,7 @@ impl WaylandWindowState {
                     .cast::<c_void>(),
             };
             let config = WgpuSurfaceConfig {
-                size: Size {
-                    width: DevicePixels(f32::from(bounds.size.width) as i32),
-                    height: DevicePixels(f32::from(bounds.size.height) as i32),
-                },
+                size: bounds.size.to_device_pixels(scale),
                 transparent: true,
                 // Prefer Mailbox to avoid blocking. Falls back to FIFO if Mailbox is unsupported.
                 preferred_present_mode: Some(wgpu::PresentMode::Mailbox),
@@ -662,6 +739,12 @@ impl WaylandWindowState {
             .and(options.titlebar)
             .and_then(|titlebar| titlebar.title)
             .unwrap_or_default();
+        if let Some(viewport) = &viewport {
+            viewport.set_destination(
+                (f32::from(bounds.size.width) * surface_factor).round() as i32,
+                (f32::from(bounds.size.height) * surface_factor).round() as i32,
+            );
+        }
         Ok(Self {
             surface_state,
             parent,
@@ -677,7 +760,9 @@ impl WaylandWindowState {
             display: None,
             renderer: Some(renderer),
             bounds,
-            scale: 1.0,
+            scale,
+            compositor_scale,
+            surface_factor,
             input_handler: None,
             decorations: WindowDecorations::Client,
             background_appearance: WindowBackgroundAppearance::Opaque,
@@ -868,6 +953,7 @@ impl WaylandWindow {
         target_output: Option<wl_output::WlOutput>,
     ) -> anyhow::Result<(Self, ObjectId)> {
         let surface = globals.compositor.create_surface(&globals.qh, ());
+        let initial_scale = effective_ui_scale(1.0);
         let surface_state = WaylandSurfaceState::new(
             &surface,
             &globals,
@@ -875,6 +961,7 @@ impl WaylandWindow {
             parent.clone(),
             popup_grab,
             target_output,
+            initial_scale,
         )?;
 
         if let Some(fractional_scale_manager) = globals.fractional_scale_manager.as_ref() {
@@ -1191,12 +1278,13 @@ impl WaylandWindowStatePtr {
             let state = self.state.borrow_mut();
             state.surface_state.ack_configure(serial);
 
+            let factor = state.surface_factor;
             let window_geometry = inset_by_tiling(
                 state.bounds.map_origin(|_| px(0.0)),
                 state.inset(),
                 state.tiling,
             )
-            .map(|v| f32::from(v) as i32)
+            .map(|v| (f32::from(v) * factor).round() as i32)
             .map_size(|v| if v <= 0 { 1 } else { v });
 
             state.surface_state.set_geometry(
@@ -1255,7 +1343,7 @@ impl WaylandWindowStatePtr {
 
     pub(crate) fn handle_fractional_scale_event(&self, event: wp_fractional_scale_v1::Event) {
         if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
-            self.rescale(scale as f32 / 120.0);
+            self.set_compositor_scale(scale as f32 / 120.0);
             self.request_redraw();
         }
     }
@@ -1267,8 +1355,15 @@ impl WaylandWindowStatePtr {
                 height,
                 states,
             } => {
-                self.state.borrow_mut().in_progress_configure =
-                    Some(InProgressConfigure::toplevel(width, height, &states));
+                let factor = self.state.borrow().surface_factor;
+                let mut configure = InProgressConfigure::toplevel(width, height, &states);
+                configure.size = configure.size.map(|size| {
+                    size(
+                        px(f32::from(size.width) / factor),
+                        px(f32::from(size.height) / factor),
+                    )
+                });
+                self.state.borrow_mut().in_progress_configure = Some(configure);
 
                 false
             }
@@ -1363,10 +1458,14 @@ impl WaylandWindowStatePtr {
             // Only the size is needed, the position is the compositor's. The following
             // xdg_surface.configure applies the change.
             xdg_popup::Event::Configure { width, height, .. } => {
+                let factor = self.state.borrow().surface_factor;
                 let size = if width <= 0 || height <= 0 {
                     None
                 } else {
-                    Some(size(px(width as f32), px(height as f32)))
+                    Some(size(
+                        px(width as f32 / factor),
+                        px(height as f32 / factor),
+                    ))
                 };
 
                 self.state.borrow_mut().in_progress_configure = Some(InProgressConfigure {
@@ -1415,7 +1514,7 @@ impl WaylandWindowStatePtr {
                 if state.surface.version() < wl_surface::EVT_PREFERRED_BUFFER_SCALE_SINCE {
                     state.surface.set_buffer_scale(scale);
                     drop(state);
-                    self.rescale(scale as f32);
+                    self.set_compositor_scale(scale as f32);
                 } else {
                     drop(state);
                 }
@@ -1437,7 +1536,7 @@ impl WaylandWindowStatePtr {
                 if state.surface.version() < wl_surface::EVT_PREFERRED_BUFFER_SCALE_SINCE {
                     state.surface.set_buffer_scale(scale);
                     drop(state);
-                    self.rescale(scale as f32);
+                    self.set_compositor_scale(scale as f32);
                 } else {
                     drop(state);
                 }
@@ -1451,7 +1550,7 @@ impl WaylandWindowStatePtr {
                 if state.globals.fractional_scale_manager.is_none() {
                     state.surface.set_buffer_scale(factor);
                     drop(state);
-                    self.rescale(factor as f32);
+                    self.set_compositor_scale(factor as f32);
                     self.request_redraw();
                 }
             }
@@ -1483,7 +1582,7 @@ impl WaylandWindowStatePtr {
     }
 
     pub(crate) fn set_size_and_scale(&self, size: Option<Size<Pixels>>, scale: Option<f32>) {
-        let (size, scale) = {
+        let (size, scale, factor) = {
             let mut state = self.state.borrow_mut();
             if size.is_none_or(|size| size == state.bounds.size)
                 && scale.is_none_or(|scale| scale == state.scale)
@@ -1500,7 +1599,7 @@ impl WaylandWindowStatePtr {
             if let Some(renderer) = &mut state.renderer {
                 renderer.update_drawable_size(device_bounds.size);
             }
-            (state.bounds.size, state.scale)
+            (state.bounds.size, state.scale, state.surface_factor)
         };
 
         let callback = self.callbacks.borrow_mut().resize.take();
@@ -1509,11 +1608,75 @@ impl WaylandWindowStatePtr {
             self.callbacks.borrow_mut().resize = Some(fun);
         }
 
-        let state = self.state.borrow_mut();
+        let state = self.state.borrow();
         if let Some(viewport) = &state.viewport {
-            viewport.set_destination(f32::from(size.width) as i32, f32::from(size.height) as i32);
+            viewport.set_destination(
+                (f32::from(size.width) * factor).round() as i32,
+                (f32::from(size.height) * factor).round() as i32,
+            );
         }
-        update_window(state);
+        drop(state);
+        update_window(self.state.borrow_mut());
+    }
+
+    pub(crate) fn surface_factor(&self) -> f32 {
+        self.state.borrow().surface_factor
+    }
+
+    pub(crate) fn set_compositor_scale(&self, compositor_scale: f32) {
+        let scale = effective_ui_scale(compositor_scale);
+        let (size, factor) = {
+            let mut state = self.state.borrow_mut();
+            let new_factor = if compositor_scale > 0.0 {
+                scale / compositor_scale
+            } else {
+                1.0
+            };
+            if (state.compositor_scale - compositor_scale).abs() < 0.0001
+                && (state.scale - scale).abs() < 0.0001
+            {
+                return;
+            }
+            let old_factor = state.surface_factor;
+            state.compositor_scale = compositor_scale;
+            state.scale = scale;
+            state.surface_factor = new_factor;
+            if (old_factor - new_factor).abs() > 0.0001 {
+                let ratio = old_factor / new_factor;
+                state.bounds.size = state
+                    .bounds
+                    .size
+                    .map(|dimension| px(f32::from(dimension) * ratio));
+                state.window_bounds.size = state
+                    .window_bounds
+                    .size
+                    .map(|dimension| px(f32::from(dimension) * ratio));
+                if let WaylandSurfaceState::LayerShell(layer) = &mut state.surface_state {
+                    layer.surface_factor = new_factor;
+                }
+            }
+            let device_bounds = state.bounds.to_device_pixels(state.scale);
+            if let Some(renderer) = &mut state.renderer {
+                renderer.update_drawable_size(device_bounds.size);
+            }
+            (state.bounds.size, state.surface_factor)
+        };
+
+        let callback = self.callbacks.borrow_mut().resize.take();
+        if let Some(mut fun) = callback {
+            fun(size, scale);
+            self.callbacks.borrow_mut().resize = Some(fun);
+        }
+
+        let state = self.state.borrow();
+        if let Some(viewport) = &state.viewport {
+            viewport.set_destination(
+                (f32::from(size.width) * factor).round() as i32,
+                (f32::from(size.height) * factor).round() as i32,
+            );
+        }
+        drop(state);
+        update_window(self.state.borrow_mut());
     }
 
     fn notify_resize(&self) {
@@ -1530,10 +1693,6 @@ impl WaylandWindowStatePtr {
 
     pub(crate) fn resize(&self, size: Size<Pixels>) {
         self.set_size_and_scale(Some(size), None);
-    }
-
-    pub(crate) fn rescale(&self, scale: f32) {
-        self.set_size_and_scale(None, Some(scale));
     }
 
     pub(crate) fn close(&self) {
@@ -1767,9 +1926,12 @@ impl PlatformWindow for WaylandWindow {
                     .as_ref()
                     .map(|parent| parent.window_geometry())
                     .unwrap_or_default();
-                state
-                    .surface_state
-                    .reposition_popup(&state.globals, size, parent_geometry);
+                state.surface_state.reposition_popup(
+                    &state.globals,
+                    size,
+                    parent_geometry,
+                    state.surface_factor,
+                );
             }
             return;
         }
@@ -1777,6 +1939,7 @@ impl PlatformWindow for WaylandWindow {
         // Keep window geometry consistent with configure handling. On Wayland, window geometry is
         // surface-local: resizing should not attempt to translate the window; the compositor
         // controls placement. We also account for client-side decoration insets and tiling.
+        let factor = state.surface_factor;
         let window_geometry = inset_by_tiling(
             Bounds {
                 origin: Point::default(),
@@ -1785,7 +1948,7 @@ impl PlatformWindow for WaylandWindow {
             state.inset(),
             state.tiling,
         )
-        .map(|v| f32::from(v) as i32)
+        .map(|v| (f32::from(v) * factor).round() as i32)
         .map_size(|v| if v <= 0 { 1 } else { v });
 
         state.surface_state.set_geometry(
@@ -2106,11 +2269,12 @@ impl PlatformWindow for WaylandWindow {
         let state = self.borrow();
         let serial = state.client.get_serial(SerialKind::MousePress);
         if let Some(toplevel) = state.surface_state.toplevel() {
+            let factor = state.surface_factor;
             toplevel.show_window_menu(
                 &state.globals.seat,
                 serial.as_raw(),
-                f32::from(position.x) as i32,
-                f32::from(position.y) as i32,
+                (f32::from(position.x) * factor).round() as i32,
+                (f32::from(position.y) * factor).round() as i32,
             );
         }
     }
@@ -2147,7 +2311,7 @@ impl PlatformWindow for WaylandWindow {
         let state = self.borrow();
         if state
             .surface_state
-            .set_exclusive_zone(f32::from(zone) as i32)
+            .set_exclusive_zone((f32::from(zone) * state.surface_factor).round() as i32)
         {
             // Commit to apply it immediately, otherwise it only takes effect
             // on the next frame.
@@ -2176,8 +2340,9 @@ impl PlatformWindow for WaylandWindow {
                     .globals
                     .compositor
                     .create_region(&state.globals.qh, ());
+                let factor = state.surface_factor;
                 for rect in rects {
-                    let rect = rect.map(|pixels| f32::from(pixels) as i32);
+                    let rect = rect.map(|pixels| (f32::from(pixels) * factor).round() as i32);
                     wl_region.add(
                         rect.origin.x,
                         rect.origin.y,
@@ -2398,12 +2563,13 @@ fn update_window(mut state: RefMut<WaylandWindowState>) {
         renderer.update_transparency(!opaque);
     }
 
+    let factor = state.surface_factor;
     let area = inset_by_tiling(
         state.bounds.map_origin(|_| px(0.0)),
         state.inset(),
         state.tiling,
     )
-    .map(|value| value.to_i32())
+    .map(|value| (f32::from(value) * factor).round() as i32)
     .map_size(|value| value.max(0));
 
     let region = state
@@ -2447,7 +2613,10 @@ fn update_window(mut state: RefMut<WaylandWindowState>) {
                 state.background_effects = Some(background_effects);
             }
 
-            add_rounded_rect(area, state.client_corner_radii, |x, y, width, height| {
+            let radii = state
+                .client_corner_radii
+                .map(|radius| px(f32::from(radius) * factor));
+            add_rounded_rect(area, radii, |x, y, width, height| {
                 region.add(x, y, width, height);
             });
 

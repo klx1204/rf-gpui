@@ -1,5 +1,5 @@
 use anyhow::{Context as _, Result};
-use etagere::{AtlasAllocator, size2};
+use etagere::{BucketedAtlasAllocator, size2};
 use gpui::{
     AtlasBackend, AtlasInvalidationFlag, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind,
     AtlasTextureList, AtlasTile, Bounds, DevicePixels, PlatformAtlas, Point, Size, TileId,
@@ -414,14 +414,15 @@ impl WgpuAtlasTextures {
         {
             return None;
         }
-        let dedicated = is_dedicated_size(size);
+        // UOS 20 (Mali GLES): share the polychrome pages again, as 0.13.2 did.
+        let dedicated = false;
         if !dedicated {
             let textures = &mut self.storage[texture_kind];
 
             if let Some(tile) = textures
                 .iter_mut()
                 .rev()
-                .filter(|texture| !texture.dedicated && texture.is_image == is_image)
+                .filter(|texture| !texture.dedicated)
                 .find_map(|texture| texture.allocate(size))
             {
                 return Some(tile);
@@ -448,7 +449,7 @@ impl WgpuAtlasTextures {
         let size = if dedicated {
             min_size.min(&max_atlas_size)
         } else {
-            DEFAULT_ATLAS_SIZE.min(&max_atlas_size)
+            min_size.min(&max_atlas_size).max(&DEFAULT_ATLAS_SIZE)
         };
         let format = match kind {
             AtlasTextureKind::Monochrome => wgpu::TextureFormat::R8Unorm,
@@ -494,7 +495,7 @@ impl WgpuAtlasTextures {
             dedicated,
             is_image,
             byte_size,
-            allocator: AtlasAllocator::new(device_size_to_etagere(size)),
+            allocator: BucketedAtlasAllocator::new(device_size_to_etagere(size)),
             format,
             texture,
             view,
@@ -625,7 +626,7 @@ struct WgpuAtlasTexture {
     dedicated: bool,
     is_image: bool,
     byte_size: usize,
-    allocator: AtlasAllocator,
+    allocator: BucketedAtlasAllocator,
     texture: wgpu::Texture,
     view: wgpu::TextureView,
     format: wgpu::TextureFormat,
