@@ -456,8 +456,8 @@ impl WgpuContext {
         };
         let adapter_limits = adapter.limits();
         let mut required_limits = base_limits
-            .using_resolution(adapter_limits)
-            .using_alignment(adapter_limits);
+            .using_resolution(adapter_limits.clone())
+            .using_alignment(adapter_limits.clone());
         // Older GL drivers (Mesa llvmpipe with OpenGL 3.3) report zero compute
         // limits. The renderer does not use compute, so clamp these to what the
         // adapter supports instead of failing device creation.
