@@ -197,9 +197,6 @@ pub(super) struct WaylandWindowState {
     presentation: PresentationState,
     pending_frame_callback: Option<wl_callback::WlCallback>,
     in_progress_configure: Option<InProgressConfigure>,
-    // Rebuilding the EGL surface detaches the buffer on libmali (UOS 20),
-    // which makes KWin treat an interactive resize as an empty window.
-    defer_surface_resize: bool,
     in_progress_window_controls: Option<WindowControls>,
     window_controls: WindowControls,
     client_inset: Option<Pixels>,
@@ -774,7 +771,6 @@ impl WaylandWindowState {
             tiling: Tiling::default(),
             window_bounds: bounds,
             in_progress_configure: None,
-            defer_surface_resize: false,
             client,
             appearance,
             handle,
@@ -1216,7 +1212,6 @@ impl WaylandWindowStatePtr {
                     }
                 }
             }
-            let mut preview_size = None;
             {
                 let mut state = self.state.borrow_mut();
 
@@ -1229,13 +1224,6 @@ impl WaylandWindowStatePtr {
                     state.tiling = configure.tiling;
                     let visibility_changed = state.visibility != configure.visibility;
                     state.visibility = configure.visibility;
-                    // On Mali, resizing the EGL surface detaches the Wayland buffer
-                    // until the next swap. Keep the old buffer attached and the
-                    // layout frozen while the user drags an edge, update only the
-                    // xdg geometry and viewport, and resize once the compositor
-                    // ends the interactive resize.
-                    let interactive = configure.resizing;
-                    state.defer_surface_resize = interactive;
                     // Every configure must be applied: acking one size while submitting
                     // the previous buffer geometry leaves the compositor's interactive
                     // resize out of sync. Redraws are coalesced by the frame loop.
@@ -1248,14 +1236,10 @@ impl WaylandWindowStatePtr {
                             );
                         }
                         if let Some(size) = configure.size {
-                            if interactive {
-                                preview_size = Some(size);
-                            } else {
-                                state.window_bounds = Bounds {
-                                    origin: Point::default(),
-                                    size,
-                                };
-                            }
+                            state.window_bounds = Bounds {
+                                origin: Point::default(),
+                                size,
+                            };
                         }
                     }
                     let resized = configure.size.is_some_and(|size| size != state.bounds.size);
@@ -1263,7 +1247,7 @@ impl WaylandWindowStatePtr {
                     if visibility_changed {
                         self.report_visibility(configure.visibility);
                     }
-                    if !interactive && let Some(size) = configure.size {
+                    if let Some(size) = configure.size {
                         self.resize(size);
                     }
                     if fullscreen_changed {
@@ -1283,12 +1267,8 @@ impl WaylandWindowStatePtr {
             state.surface_state.ack_configure(serial);
 
             let factor = state.surface_factor;
-            let geometry_size = preview_size.unwrap_or(state.bounds.size);
             let window_geometry = inset_by_tiling(
-                Bounds {
-                    origin: Point::default(),
-                    size: geometry_size,
-                },
+                state.bounds.map_origin(|_| px(0.0)),
                 state.inset(),
                 state.tiling,
             )
@@ -1301,15 +1281,6 @@ impl WaylandWindowStatePtr {
                 window_geometry.size.width,
                 window_geometry.size.height,
             );
-            if let Some(viewport) = &state.viewport {
-                // During an interactive resize this scales the still-attached old
-                // buffer to the new window surface; the final configure restores it
-                // to the layout size.
-                viewport.set_destination(
-                    (f32::from(geometry_size.width) * factor).round() as i32,
-                    (f32::from(geometry_size.height) * factor).round() as i32,
-                );
-            }
 
             let initial_configure = self.frame_loop.get() == FrameLoop::Unconfigured;
             update_window(state);
@@ -1320,9 +1291,7 @@ impl WaylandWindowStatePtr {
                 // rendered. A slow frame must not leave the compositor without an
                 // acknowledged size during an interactive resize.
                 self.state.borrow().surface.commit();
-                if preview_size.is_none() {
-                    self.request_redraw();
-                }
+                self.request_redraw();
             }
         }
     }
@@ -2253,12 +2222,8 @@ impl PlatformWindow for WaylandWindow {
         }
 
         // Resize the GL swapchain here, after the configure was acknowledged and
-        // committed, so a slow driver call never stalls the resize reply. During
-        // an interactive resize it waits until the compositor sends the final
-        // configure, since libmali detaches the buffer while rebuilding it.
-        if !state.defer_surface_resize {
-            renderer.update_drawable_size(drawable_size);
-        }
+        // committed, so a slow driver call never stalls the resize reply.
+        renderer.update_drawable_size(drawable_size);
 
         // Surface state changed during this GPUI tick is included in this presentation.
         state.redraw_requested = false;
